@@ -24,6 +24,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # 平时锁定稳定版；想全自动追新可改为 "latest"
   MIHOMO_VERSION: "v1.19.27"
   REQUESTS_VERSION: "2.34.2"
 
@@ -35,7 +36,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 20
 
@@ -45,7 +46,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_VERSION: ${{ inputs.mihomo_version }}
         run: |
-          TARGET="${INPUT_VERSION:-$MIHOMO_VERSION}"
+          TARGET="${INPUT_VERSION:-}"
+          TARGET="${TARGET#"${TARGET%%[![:space:]]*}"}"
+          TARGET="${TARGET%"${TARGET##*[![:space:]]}"}"
+          TARGET="${TARGET:-$MIHOMO_VERSION}"
+
           if [ "$TARGET" = "latest" ]; then
             TAG=$(curl -fsSL --retry 3 --retry-delay 2 --max-time 15 \
               -H "Authorization: Bearer ${GH_TOKEN}" \
@@ -54,16 +59,18 @@ jobs:
           else
             TAG="$TARGET"
           fi
+
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
             echo "::error::Invalid mihomo version: $TAG"
             exit 1
           fi
+
           echo "Resolved Mihomo version: $TAG"
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Cache Mihomo Binary
         id: cache-mihomo
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/mihomo-bin
           key: mihomo-linux-amd64-${{ steps.resolve.outputs.version }}
@@ -85,6 +92,11 @@ jobs:
           EXPECTED_SHA256=$(jq -er --arg name "$ASSET_NAME" \
             '.assets[] | select(.name == $name) | (.digest // error("Missing asset digest")) | sub("^sha256:"; "")' <<< "$RELEASE_JSON")
 
+          if [[ ! "$EXPECTED_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::Unexpected SHA256 format: $EXPECTED_SHA256"
+            exit 1
+          fi
+
           curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$RUNNER_TEMP/mihomo.gz" "$DOWNLOAD_URL"
           echo "${EXPECTED_SHA256}  $RUNNER_TEMP/mihomo.gz" | sha256sum -c -
 
@@ -96,11 +108,11 @@ jobs:
       - name: Run Merge and Convert
         run: |
           chmod +x "$RUNNER_TEMP/mihomo-bin/mihomo"
-          echo "$RUNNER_TEMP/mihomo-bin" >> "$GITHUB_PATH"
+          export PATH="$RUNNER_TEMP/mihomo-bin:$PATH"
           "$RUNNER_TEMP/mihomo-bin/mihomo" -v
 
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --no-cache-dir -q "requests==${REQUESTS_VERSION}"
+          "$RUNNER_TEMP/venv/bin/pip" install --no-cache-dir --disable-pip-version-check -q "requests==${REQUESTS_VERSION}"
 
           mkdir -p output
           ln -sf "$RUNNER_TEMP/mihomo-bin/mihomo" ./mihomo
@@ -125,13 +137,14 @@ jobs:
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
 
-          git add -A -- 'output/*.mrs'
+          git add -A -- output/
 
           if git diff --staged --quiet; then
-            echo "No changes detected in output/*.mrs. Skipping push."
+            echo "No changes detected in output/. Skipping push."
             exit 0
           fi
 
           git commit -m "Auto Update: $(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
-          git pull --rebase origin main
+          git status --short
+          git pull --rebase --autostash origin main
           git push origin HEAD:main
