@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "55 8 * * *" # UTC 08:55（北京 16:55）
   workflow_dispatch:
+    inputs:
+      mihomo_version:
+        description: "临时指定 Mihomo 版本（如 v1.19.27 或 latest，留空使用默认值）"
+        required: false
+        default: ""
+        type: string
   push:
     branches:
       - main
@@ -18,9 +24,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # 平时锁定稳定版；想全自动追新可改为 "latest"
   MIHOMO_VERSION: "v1.19.27"
-  # 请填入 v1.19.27 Release 页面中 mihomo-linux-amd64-v1.19.27.gz 的官方 SHA256
-  MIHOMO_SHA256: "<REPLACE_WITH_V1_19_27_SHA256>"
+  REQUESTS_VERSION: "2.32.3"
 
 jobs:
   build:
@@ -30,10 +36,10 @@ jobs:
       contents: write
     steps:
       - name: Checkout Code
-        # 建议替换为对应版本的完整 Commit SHA
-        uses: actions/checkout@v4
+        # 如需更严格的供应链锁定，可将 v7 替换为对应 Release 的 40 位 Commit SHA
+        uses: actions/checkout@v7
         with:
-          fetch-depth: 0
+          fetch-depth: 20
 
       - name: Log Runner Server Info
         run: |
@@ -44,23 +50,78 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Setup Python and Dependencies
+      - name: Resolve Mihomo Version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_VERSION: ${{ inputs.mihomo_version }}
         run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q "requests==2.32.3"
+          TARGET="${INPUT_VERSION:-$MIHOMO_VERSION}"
+          if [ "$TARGET" = "latest" ]; then
+            TAG=$(curl -fsSL --retry 3 --retry-delay 2 --max-time 15 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -er '.tag_name')
+          else
+            TAG="$TARGET"
+          fi
+          echo "Resolved Mihomo version: $TAG"
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Mihomo Binary
+        id: cache-mihomo
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/mihomo-bin
+          key: mihomo-linux-amd64-${{ steps.resolve.outputs.version }}
 
       - name: Download and Verify Mihomo Kernel
+        if: steps.cache-mihomo.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.resolve.outputs.version }}
         run: |
-          URL="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
-          wget -q --tries=3 --timeout=30 -O "$RUNNER_TEMP/mihomo.gz" "$URL"
-          echo "${MIHOMO_SHA256}  $RUNNER_TEMP/mihomo.gz" | sha256sum -c -
-          gunzip -f "$RUNNER_TEMP/mihomo.gz"
-          chmod +x "$RUNNER_TEMP/mihomo"
-          "$RUNNER_TEMP/mihomo" -v
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          ASSET_NAME="mihomo-linux-amd64-${VERSION}.gz"
+          RELEASE_JSON=$(curl -fsSL --retry 3 --retry-delay 2 --max-time 15 \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/MetaCubeX/mihomo/releases/tags/${VERSION}")
+
+          DOWNLOAD_URL=$(jq -er --arg name "$ASSET_NAME" \
+            '.assets[] | select(.name == $name) | .browser_download_url' <<< "$RELEASE_JSON")
+          EXPECTED_SHA256=$(jq -er --arg name "$ASSET_NAME" \
+            '.assets[] | select(.name == $name) | (.digest // error("Missing asset digest")) | sub("^sha256:"; "")' <<< "$RELEASE_JSON")
+
+          curl -fsSL --retry 3 --retry-delay 2 --max-time 60 -o "$RUNNER_TEMP/mihomo.gz" "$DOWNLOAD_URL"
+          echo "${EXPECTED_SHA256}  $RUNNER_TEMP/mihomo.gz" | sha256sum -c -
+
+          mkdir -p "$RUNNER_TEMP/mihomo-bin"
+          gunzip -c "$RUNNER_TEMP/mihomo.gz" > "$RUNNER_TEMP/mihomo-bin/mihomo"
+          chmod +x "$RUNNER_TEMP/mihomo-bin/mihomo"
+
+      - name: Verify Mihomo Executable
+        run: |
+          chmod +x "$RUNNER_TEMP/mihomo-bin/mihomo"
+          echo "$RUNNER_TEMP/mihomo-bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/mihomo-bin/mihomo" -v
+
+      - name: Cache Pip Downloads
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/pip
+          key: pip-${{ runner.os }}-requests-${{ env.REQUESTS_VERSION }}
+
+      - name: Setup Python Dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q "requests==${REQUESTS_VERSION}"
 
       - name: Run Merge and Convert
-        run: "$RUNNER_TEMP/venv/bin/python" convert.py
+        run: |
+          mkdir -p output
+          ln -sf "$RUNNER_TEMP/mihomo-bin/mihomo" ./mihomo
+          trap 'rm -f ./mihomo' EXIT
+          "$RUNNER_TEMP/venv/bin/python" convert.py
 
       - name: Git Push
         run: |
@@ -76,4 +137,4 @@ jobs:
 
           git commit -m "Auto Update: $(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
           git pull --rebase origin main
-          git push origin main
+          git push origin HEAD:main
