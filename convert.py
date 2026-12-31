@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Optional, Set, Tuple, Union
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -19,16 +19,25 @@ IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 
 # 必选规则源：任一拉取失败将中止构建，防止用残缺数据覆盖旧产物
 REQUIRED_URLS: List[str] = [
-    "https://raw.githubusercontent.com/QuixoticHeart/rule-set/ruleset/meta/ipcidr/gfw.list",
-    "https://raw.githubusercontent.com/QuixoticHeart/rule-set/refs/heads/ruleset/meta/ipcidr/proxy.list",
     "https://github.com/DustinWin/geoip/releases/download/ips/netflixip.list",
 ]
 
 # 可选独立规则源（按需扩展）
-OPTIONAL_URLS: List[str] = []
+# 注：以下两个 QuixoticHeart 上游 IP-CIDR 源当前返回 404，确认去向或找到替代源前暂不启用
+OPTIONAL_URLS: List[str] = [
+    # "https://raw.githubusercontent.com/QuixoticHeart/rule-set/ruleset/meta/ipcidr/gfw.list",
+    # "https://raw.githubusercontent.com/QuixoticHeart/rule-set/refs/heads/ruleset/meta/ipcidr/proxy.list",
+]
 
-# lord-alfred/ipranges 服务列表（归入可选源，允许在阈值内降级）
-SERVICES: List[str] = ["facebook", "github", "twitter", "telegram", "openai", "perplexity"]
+# lord-alfred/ipranges 服务与实际存在的协议映射（openai / perplexity 仅提供 IPv4）
+SERVICE_PROTOCOLS: Dict[str, Tuple[str, ...]] = {
+    "facebook": ("ipv4", "ipv6"),
+    "github": ("ipv4", "ipv6"),
+    "twitter": ("ipv4", "ipv6"),
+    "telegram": ("ipv4", "ipv6"),
+    "openai": ("ipv4",),
+    "perplexity": ("ipv4",),
+}
 BASE_URL = "https://raw.githubusercontent.com/lord-alfred/ipranges/main/{}/{}.txt"
 
 # 安全与容错阈值
@@ -247,13 +256,13 @@ def fetch_and_parse_worker(
             content_length = resp.headers.get("Content-Length")
             if content_length:
                 try:
-                    if int(content_length) > MAX_RESPONSE_BYTES:
-                        raise ValueError(
-                            f"Content-Length ({int(content_length)} B) 超过上限 ({MAX_RESPONSE_BYTES} B)"
-                        )
-                except ValueError as ve:
-                    if "超过上限" in str(ve):
-                        raise
+                    parsed_length = int(content_length)
+                except ValueError:
+                    parsed_length = 0
+                if parsed_length > MAX_RESPONSE_BYTES:
+                    raise ValueError(
+                        f"Content-Length ({parsed_length} B) 超过上限 ({MAX_RESPONSE_BYTES} B)"
+                    )
 
             total_bytes = 0
             for raw_line in resp.iter_lines():
@@ -285,6 +294,9 @@ def fetch_and_categorize(
 ) -> Tuple[Set[ipaddress.IPv4Network], Set[ipaddress.IPv6Network]]:
     """并发 I/O 拉取并流式解析所有规则源，按必选/可选策略执行失败熔断"""
     all_urls = required_urls | optional_urls
+    if not all_urls:
+        raise RuntimeError("未配置任何有效的规则源 URL。")
+
     ipv4_networks: Set[ipaddress.IPv4Network] = set()
     ipv6_networks: Set[ipaddress.IPv6Network] = set()
 
@@ -407,9 +419,9 @@ def main() -> int:
     # 1. 构建必选与可选 URL 集合（自动去重，必选优先）
     required_urls: Set[str] = set(REQUIRED_URLS)
     optional_urls: Set[str] = set(OPTIONAL_URLS)
-    for svc in SERVICES:
-        optional_urls.add(BASE_URL.format(svc, "ipv4"))
-        optional_urls.add(BASE_URL.format(svc, "ipv6"))
+    for svc, protocols in SERVICE_PROTOCOLS.items():
+        for proto in protocols:
+            optional_urls.add(BASE_URL.format(svc, proto))
     optional_urls -= required_urls
 
     # 2. 并发拉取 + 流式解析
