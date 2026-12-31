@@ -24,9 +24,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # 平时锁定稳定版；想全自动追新可改为 "latest"
   MIHOMO_VERSION: "v1.19.27"
-  REQUESTS_VERSION: "2.32.3"
+  REQUESTS_VERSION: "2.34.2"
 
 jobs:
   build:
@@ -36,19 +35,9 @@ jobs:
       contents: write
     steps:
       - name: Checkout Code
-        # 如需更严格的供应链锁定，可将 v7 替换为对应 Release 的 40 位 Commit SHA
         uses: actions/checkout@v7
         with:
           fetch-depth: 20
-
-      - name: Log Runner Server Info
-        run: |
-          {
-            echo "### Runner Server Info ($(date -u '+%Y-%m-%d %H:%M:%S UTC'))"
-            echo '```json'
-            curl -fsSL --max-time 10 [https://ipinfo.io](https://ipinfo.io) || echo '{"error": "ipinfo fetch failed"}'
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Resolve Mihomo Version
         id: resolve
@@ -64,6 +53,10 @@ jobs:
               https://api.github.com/repos/MetaCubeX/mihomo/releases/latest | jq -er '.tag_name')
           else
             TAG="$TARGET"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "::error::Invalid mihomo version: $TAG"
+            exit 1
           fi
           echo "Resolved Mihomo version: $TAG"
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
@@ -98,40 +91,44 @@ jobs:
           mkdir -p "$RUNNER_TEMP/mihomo-bin"
           gunzip -c "$RUNNER_TEMP/mihomo.gz" > "$RUNNER_TEMP/mihomo-bin/mihomo"
           chmod +x "$RUNNER_TEMP/mihomo-bin/mihomo"
+          rm -f "$RUNNER_TEMP/mihomo.gz"
 
-      - name: Verify Mihomo Executable
+      - name: Run Merge and Convert
         run: |
           chmod +x "$RUNNER_TEMP/mihomo-bin/mihomo"
           echo "$RUNNER_TEMP/mihomo-bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/mihomo-bin/mihomo" -v
 
-      - name: Cache Pip Downloads
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/pip
-          key: pip-${{ runner.os }}-requests-${{ env.REQUESTS_VERSION }}
-
-      - name: Setup Python Dependencies
-        run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install -q "requests==${REQUESTS_VERSION}"
+          "$RUNNER_TEMP/venv/bin/pip" install --no-cache-dir -q "requests==${REQUESTS_VERSION}"
 
-      - name: Run Merge and Convert
-        run: |
           mkdir -p output
           ln -sf "$RUNNER_TEMP/mihomo-bin/mihomo" ./mihomo
           trap 'rm -f ./mihomo' EXIT
           "$RUNNER_TEMP/venv/bin/python" convert.py
 
-      - name: Git Push
+      - name: Validate and Push Output
         run: |
+          shopt -s nullglob
+          mrs_files=(output/*.mrs)
+          if [ "${#mrs_files[@]}" -eq 0 ]; then
+            echo "::error::No .mrs files found in output/. Aborting push."
+            exit 1
+          fi
+          for f in "${mrs_files[@]}"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::Empty output file detected: $f. Aborting push."
+              exit 1
+            fi
+          done
+
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
 
-          git add -A -- output/
+          git add -A -- 'output/*.mrs'
 
           if git diff --staged --quiet; then
-            echo "No changes detected in output files. Skipping push."
+            echo "No changes detected in output/*.mrs. Skipping push."
             exit 0
           fi
 
