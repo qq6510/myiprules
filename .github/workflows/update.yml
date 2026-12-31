@@ -2,63 +2,78 @@ name: Update Merged MRS
 
 on:
   schedule:
-    - cron: "13 21 * * *"
+    - cron: "55 8 * * *" # UTC 08:55（北京 16:55）
   workflow_dispatch:
   push:
     branches:
       - main
     paths:
       - '.github/workflows/update.yml'
+      - 'convert.py'
+
+permissions: {}
+
+concurrency:
+  group: update-mrs
+  cancel-in-progress: false
+
+env:
+  MIHOMO_VERSION: "v1.19.27"
+  # 请填入 v1.19.27 Release 页面中 mihomo-linux-amd64-v1.19.27.gz 的官方 SHA256
+  MIHOMO_SHA256: "<REPLACE_WITH_V1_19_27_SHA256>"
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
       - name: Checkout Code
-        uses: actions/checkout@main
+        # 建议替换为对应版本的完整 Commit SHA
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # --- 仅增加这一段：获取服务器 IP 并追加到 txt 文件 ---
-      - name: Check and Save Runner Server Info
+      - name: Log Runner Server Info
         run: |
-          mkdir -p output
-          echo "=== Run at $(date -u '+%Y-%m-%d %H:%M:%S UTC') ===" >> output/server_ip_history.txt
-          curl -s ipinfo.io >> output/server_ip_history.txt
-          echo -e "\n" >> output/server_ip_history.txt
-      # ---------------------------------------------------
+          {
+            echo "### Runner Server Info ($(date -u '+%Y-%m-%d %H:%M:%S UTC'))"
+            echo '```json'
+            curl -fsSL --max-time 10 [https://ipinfo.io](https://ipinfo.io) || echo '{"error": "ipinfo fetch failed"}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      # 【仅修改此处】删除了整个 Set up Python 步骤，直接利用 ubuntu-latest 镜像中自带的 Python 环境
-      - name: Install Dependencies
-        run: pip install requests
-
-      - name: Download Mihomo Kernel
+      - name: Setup Python and Dependencies
         run: |
-          wget -q -O mihomo.gz https://github.com/MetaCubeX/mihomo/releases/download/v1.19.13/mihomo-linux-amd64-v1.19.13.gz
-          gunzip -f mihomo.gz
-          chmod +x mihomo
-          ./mihomo -v
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q "requests==2.32.3"
+
+      - name: Download and Verify Mihomo Kernel
+        run: |
+          URL="https://github.com/MetaCubeX/mihomo/releases/download/${MIHOMO_VERSION}/mihomo-linux-amd64-${MIHOMO_VERSION}.gz"
+          wget -q --tries=3 --timeout=30 -O "$RUNNER_TEMP/mihomo.gz" "$URL"
+          echo "${MIHOMO_SHA256}  $RUNNER_TEMP/mihomo.gz" | sha256sum -c -
+          gunzip -f "$RUNNER_TEMP/mihomo.gz"
+          chmod +x "$RUNNER_TEMP/mihomo"
+          "$RUNNER_TEMP/mihomo" -v
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
 
       - name: Run Merge and Convert
-        run: python convert.py
+        run: "$RUNNER_TEMP/venv/bin/python" convert.py
 
       - name: Git Push
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          
-          # 去除 || true，让真正的错误能够暴露出来
-          git add -f output/*
-          
+
+          git add -A -- output/
+
           if git diff --staged --quiet; then
-            echo "Warning: No changes detected in output files. Skipping push."
+            echo "No changes detected in output files. Skipping push."
             exit 0
           fi
-          
-          git commit -m "Auto Update: $(date +'%Y-%m-%d %H:%M:%S')"
-          
-          # 保持 rebase，防止极端情况下的并发冲突
-          git pull --rebase -X theirs origin main
-          
-          # 简化推送命令
+
+          git commit -m "Auto Update: $(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M:%S')"
+          git pull --rebase origin main
           git push origin main
