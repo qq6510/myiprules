@@ -1,34 +1,36 @@
 # Mihomo IP-CIDR 合并规则集
 
-面向 **Mihomo（Clash.Meta）** 内核的轻量化 IP-CIDR 规则自动聚合与转码工具。定时拉取多个活跃维护的海外服务 IP 段，经清洗校验与无损 CIDR 聚合后，输出纯文本 `.txt` 与二进制 `.mrs` 规则集，降低路由器等低内存设备的规则加载与匹配开销。
-
-## 核心特性
-
-* **精准收录，避免误伤**：聚焦 Google、GitHub、Telegram、Netflix、Facebook、Twitter/X、OpenAI、Perplexity 及海外 AI / 流媒体等明确归属服务的 IP 段；刻意排除通用 CDN 大段（Cloudflare、CloudFront、Fastly 等）与 Apple 服务段，减少直连站点被误代理。
-* **无损网段聚合**：基于 Python 内置 `ipaddress.collapse_addresses()` 合并重叠及相邻网段，压缩条目数且不吞并任何间隙地址。
-* **多层安全防护**：
-  * 仅放行公网可路由单播网段，无条件拦截私有地址、回环、CGNAT、Fake-IP（`198.18.0.0/15`）、TEST-NET、IPv4 映射 IPv6（`::ffff:0:0/96`）、NAT64、ULA、链路本地、多播及异常超网（IPv4 短于 `/8`、IPv6 短于 `/16`）。
-  * 严格解析 Clash 逗号规则，仅提取 `IP-CIDR` / `IP-CIDR6`，自动忽略 `SRC-IP-CIDR`、`IP-ASN` 与域名行。
-  * 流式限流解析，拦截 HTML 错误页，限制单行最大 4 KB、单源最大 20 MB，防范上游异常拖垮内存。
-* **失败熔断与原子更新**：区分必选源与可选源，内置最小条目数下限（IPv4 / IPv6）、IPv4 总地址量上限、短前缀来源溯源告警及 `.mrs` 非空校验；任一环节异常立即中止并保留旧产物，全部转码通过后才原子替换正式文件。
-
-## 上游规则源（共 20 个）
-
-| 来源仓库 | 收录内容 | 级别 |
-| :--- | :--- | :--- |
-| `DustinWin/geoip` | `netflixip.list`、`telegramip.list` | 必选 / 可选 |
-| `Loyalsoldier/geoip` | `google.txt`、`telegram.txt`、`facebook.txt` | 必选 / 可选 |
-| `SukkaLab/ruleset.skk.moe` | `Clash/ip/` 下 `ai.txt`、`stream.txt`、`telegram.txt` | 可选 |
-| `ACL4SSR/ACL4SSR` | `ProxyLite.list`、`ProxyGFWlist.list`（仅提取其中的 IP-CIDR） | 可选 |
-| `lord-alfred/ipranges` | `facebook`、`github`、`twitter`、`telegram`（IPv4 + IPv6）；`openai`、`perplexity`（IPv4） | 可选 |
+面向 **Mihomo（Clash.Meta）** 内核的轻量化 IP-CIDR 规则自动聚合与转码工具。定时拉取多个活跃维护的海外常用服务 IP 段，经清洗校验、IANA 保留段过滤与无损 CIDR 聚合后，输出纯文本 `.txt` 与二进制 `.mrs` 规则集，降低路由器等低内存设备的规则加载与匹配开销。
 
 ## 输出产物（`output/`）
 
-| 文本格式（`.txt`） | Mihomo 二进制格式（`.mrs`） | 说明 |
+每次构建自动输出 **4 组共 8 个文件**：
+
+| 组别 | 文本格式（`.txt`） | Mihomo 二进制（`.mrs`） | 说明 |
+| :--- | :--- | :--- | :--- |
+| **全量 IPv4** | `output/merged_ipv4.txt` | `output/merged_ipv4.mrs` | 全部 20 个源聚合后的 IPv4 网段 |
+| **全量 IPv6** | `output/merged_ipv6.txt` | `output/merged_ipv6.mrs` | 全部 20 个源聚合后的 IPv6 网段 |
+| **全量双栈** | `output/merged_all.txt` | `output/merged_all.mrs` | 全部 20 个源的 IPv4 + IPv6 合并规则集 |
+| **精简核心** | `output/merged_core.txt` | `output/merged_core.mrs` | **仅 7 个核心源**的 IPv4 + IPv6 双栈合并规则集 |
+
+## 上游规则源（共 20 个）
+
+| 来源仓库 | 核心源（7 个，同时写入 `merged_core.*`） | 补充源（13 个，仅写入全量组） |
 | :--- | :--- | :--- |
-| `merged_ipv4.txt` | `merged_ipv4.mrs` | 仅包含聚合后的 IPv4 网段 |
-| `merged_ipv6.txt` | `merged_ipv6.mrs` | 仅包含聚合后的 IPv6 网段 |
-| `merged_all.txt` | `merged_all.mrs` | IPv4 + IPv6 合并双栈规则集（推荐） |
+| `Loyalsoldier/geoip` | `google.txt`、`facebook.txt`、`telegram.txt` | — |
+| `DustinWin/geoip` | `netflixip.list` | `telegramip.list` |
+| `SukkaLab/ruleset.skk.moe` | `ai.txt`、`stream.txt`、`telegram.txt` | — |
+| `ACL4SSR/ACL4SSR` | — | `ProxyLite.list`、`ProxyGFWlist.list`（仅提取 IP-CIDR） |
+| `lord-alfred/ipranges` | — | `facebook`、`github`、`twitter`、`telegram`（v4+v6）；`openai`、`perplexity`（v4） |
+
+> 刻意未收录通用 CDN 大段（Cloudflare、CloudFront、Fastly 等）与 Apple 服务段，减少直连站点及系统服务被误代理。
+
+## 核心特性
+
+* **无损网段聚合**：基于 Python 内置 `ipaddress.collapse_addresses()` 合并重叠及相邻网段，压缩规则体积且不吞并间隙地址。
+* **完整 IANA 保留段拦截**：预聚合 15 条 IPv4 + 22 条 IPv6 保留/内网/特殊用途地址段，结合 IPv6 全球单播边界（`2000::/3`）与二分查找 $O(\log M)$ 精准判定，拦截私有地址、回环、CGNAT、Fake-IP（`198.18.0.0/15`）、TEST-NET、IPv4 映射 IPv6（`::ffff:0:0/96`）、`2001::/23` 保留段、NAT64、ULA、多播及异常超网（IPv4 短于 `/8`、IPv6 短于 `/16`）。
+* **严格格式清洗**：兼容纯 CIDR 与 Clash `IP-CIDR` / `IP-CIDR6` 逗号格式，自动剥离 UTF-8 BOM 与注释、校验协议族一致性，跳过域名、`IP-ASN`、`SRC-IP-CIDR` 及 HTML 错误页响应。
+* **高可用与低开销**：并发拉取所有规则源，单源失败仅打印警告跳过（仅在全量 20 个源均无有效网段时中止）；自动跳过 0 字节损坏 `.mrs` 产物。
 
 ## 使用方法
 
@@ -45,6 +47,15 @@ rule-providers:
     url: "[https://raw.githubusercontent.com/](https://raw.githubusercontent.com/)<你的用户名>/<你的仓库名>/main/output/merged_all.mrs"
     path: ./ruleset/merged_all.mrs
     interval: 86400
+
+  # 若仅需轻量核心服务（Google/Meta/Telegram/Netflix/AI/Stream），可改用：
+  # merged_core_ip:
+  #   type: http
+  #   behavior: ipcidr
+  #   format: mrs
+  #   url: "[https://raw.githubusercontent.com/](https://raw.githubusercontent.com/)<你的用户名>/<你的仓库名>/main/output/merged_core.mrs"
+  #   path: ./ruleset/merged_core.mrs
+  #   interval: 86400
 
 rules:
   # ... 域名规则放在此处 ...
